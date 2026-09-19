@@ -14,7 +14,7 @@ speakers, one for car audio.
 
 | Before | After |
 | --- | --- |
-| ![Before](校准前.png) | ![After](效果.png) |
+| ![Before](校准前.png) | ![After](校准后.jpg) |
 
 ## Background
 
@@ -91,6 +91,7 @@ Outputs land in `output/`:
 | `room_eq_48000Hz.wav`, `room_eq_44100Hz.wav` | Stereo minimum-phase FIR kernels — the recommended output |
 | `left_eq.txt`, `right_eq.txt` | GraphicEQ text, for setups where convolution is unavailable |
 | `15…19_*.png` | Predicted before/after response, residual against target, and the boost-ceiling curves |
+| `20…21_*.png` | L+R sum diagnostics — only when `L+R合成数据/` is present (see below) |
 
 The script reads each generated `.wav` back and verifies its magnitude response
 against the intended correction; the design keeps the worst-case error below
@@ -110,6 +111,41 @@ APO will not load it — hence the two variants.
 No `Preamp:` line is written. Overall gain and headroom are left to the user; the
 script prints the largest boost it applied so an appropriate attenuation can be
 chosen.
+
+### 4. Optional: check what the two speakers do together
+
+Everything above equalises each speaker flat *on its own*, which says nothing
+about the sum. Two channels can each measure flat and still cancel at the
+listening position, because cancellation depends on the relative phase the two
+paths arrive with — and no per-channel magnitude filter controls that. Boosting
+such a null spends amplifier headroom and driver excursion without filling it.
+
+To see it, measure both channels playing **together** at the same head
+positions, same levels, same 90° mic orientation, and export exactly like the
+other batches into `L+R合成数据/`:
+
+```
+L+R合成数据/
+  L+R 90-1 ….txt
+  L+R 90-2 ….txt
+  ...
+```
+
+```
+python eq_sum_check.py
+```
+
+The script reports `sum_gain` — the measured L+R response minus the incoherent
+power sum of the two channels, which reads +3 dB when the speakers add fully in
+phase, 0 dB when they add with random relative phase, and negative where they
+cancel. It also sanity-checks that the L+R sweep drove the two channels at the
+same level as the individual sweeps (the 2–8 kHz sum gain must come out near
+0 dB) and refuses to draw conclusions if it did not.
+
+When that directory is present, `eq_make.py` consumes the result automatically
+and forbids boost wherever the two channels measurably cancel below 250 Hz;
+cuts are never restricted. Without the directory the pipeline behaves exactly
+as before.
 
 ## Car EQ
 

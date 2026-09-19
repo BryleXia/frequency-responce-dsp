@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Callable
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -238,6 +239,62 @@ def smooth_oct(
     return full_conv[n_points - 1 : n_points - 1 + len(spl)]
 
 
+def variable_smooth_oct(
+    freq: np.ndarray,
+    spl: np.ndarray,
+    nodes: list[tuple[float, float]],
+) -> np.ndarray:
+    """Fractional-octave smoothing whose bandwidth varies with frequency.
+
+    *nodes* is ``[(Hz, fraction), ...]`` sorted by frequency.  The fraction is
+    log-interpolated against log-frequency between nodes and held flat outside
+    the node range.  Implemented by smoothing once at each distinct fraction
+    with :func:`smooth_oct` and blending the results per point, so every
+    constituent curve is a genuine fixed-bandwidth smoothing result.
+
+    Why the bandwidth should vary at all: a fixed fraction is simultaneously
+    too coarse where the response is reproducible and too fine where it is
+    not.  Split-half reliability on the 8-position room batch (4 vs 4
+    positions, Spearman-Brown corrected) measures exactly that -- below 600 Hz
+    the fine structure of the spatial average is reproducible to 1/24 octave
+    and beyond (r >= 0.93), so 1/6 was discarding real, correctable detail;
+    above 8 kHz it is barely reproducible at any bandwidth (r <= 0.41, and
+    ~0 for the R channel), so there is nothing to gain by resolving it finer.
+    """
+    if len(freq) != len(spl):
+        raise ValueError("freq and spl must have the same length.")
+    if not nodes:
+        raise ValueError("nodes must contain at least one (Hz, fraction) pair.")
+    node_freq = [float(f) for f, _ in nodes]
+    node_frac = [float(x) for _, x in nodes]
+    if any(f <= 0 for f in node_freq) or any(x <= 0 for x in node_frac):
+        raise ValueError("Node frequencies and fractions must be positive.")
+    if len(node_freq) > 1 and any(
+        b <= a for a, b in zip(node_freq, node_freq[1:])
+    ):
+        raise ValueError("Nodes must be sorted by strictly increasing frequency.")
+
+    fractions = sorted(set(node_frac))
+    if len(fractions) == 1:
+        return smooth_oct(freq, spl, fractions[0])
+
+    smoothed = {x: smooth_oct(freq, spl, x) for x in fractions}
+    # Target fraction per point, interpolated in log-log space.
+    log_target = np.interp(
+        np.log10(freq), np.log10(node_freq), np.log10(node_frac)
+    )
+    log_avail = np.log10(fractions)
+    # Blend between the two bracketing fixed-bandwidth curves.
+    idx = np.clip(np.searchsorted(log_avail, log_target), 1, len(log_avail) - 1)
+    lo_val = log_avail[idx - 1]
+    hi_val = log_avail[idx]
+    weight = np.clip((log_target - lo_val) / (hi_val - lo_val), 0.0, 1.0)
+    stack = np.vstack([smoothed[x] for x in fractions])
+    lo_curve = stack[idx - 1, np.arange(len(freq))]
+    hi_curve = stack[idx, np.arange(len(freq))]
+    return lo_curve * (1.0 - weight) + hi_curve * weight
+
+
 def estimate_ppo(freq: np.ndarray) -> float:
     """Estimate the median points-per-octave of a frequency grid."""
     log_diffs = np.diff(np.log2(freq))
@@ -300,6 +357,43 @@ def consistency_boost_ceiling(
     return np.clip(cap - slope * np.maximum(0.0, spread - tolerance), 0.0, cap)
 
 
+def incoherent_sum_db(spl_a: np.ndarray, spl_b: np.ndarray) -> np.ndarray:
+    """Power sum of two SPL curves (dB) — the level two *uncorrelated* sources
+    of these magnitudes would produce together."""
+    return 10 * np.log10(10 ** (np.asarray(spl_a) / 10) + 10 ** (np.asarray(spl_b) / 10))
+
+
+def interference_veto_ceiling(
+    freq: np.ndarray,
+    sum_gain: np.ndarray,
+    cap: float,
+    *,
+    veto_db: float = -2.0,
+    f_max: float = 250.0,
+) -> np.ndarray:
+    """Boost ceiling that forbids boost where L and R measurably cancel.
+
+    ``sum_gain`` is a *measured* L+R-together response minus the incoherent
+    power sum of the two individual channel averages (see
+    :func:`incoherent_sum_db`).  Reference points: two sources adding in
+    phase read +3 dB, adding with random relative phase read 0 dB, and
+    cancellation reads far below 0.
+
+    This is the one thing per-channel magnitude EQ provably cannot fix: with
+    both channels equalised flat, the summed response still carries whatever
+    ripple the L/R relative phase imposes, and boosting a cancellation notch
+    spends headroom without filling it.  So where the measured sum falls more
+    than ``veto_db`` below even the incoherent sum — and only below ``f_max``,
+    where program material is correlated enough for the sum to be what the
+    listener actually hears — boost is dropped to zero.  Cuts are untouched,
+    like every other ceiling here.
+    """
+    ceiling = np.full(len(freq), float(cap))
+    vetoed = (sum_gain < veto_db) & (freq < f_max)
+    ceiling[vetoed] = 0.0
+    return ceiling
+
+
 def shelf_db(freq: np.ndarray, fc: float, gain_db: float, q: float, fs: int = 48000) -> np.ndarray:
     """Exact low-shelf magnitude response in dB, based on the audio EQ cookbook."""
     a = 10 ** (gain_db / 40)
@@ -330,7 +424,7 @@ def compute_correction(
     raw_spl: np.ndarray,
     target: np.ndarray,
     *,
-    smoothing: float = 1 / 6,
+    smoothing: float | Callable[[np.ndarray, np.ndarray], np.ndarray] = 1 / 6,
     mid_band: tuple[float, float] = (200.0, 8000.0),
     level_offset: float | None = None,
     bass_taper: tuple[float, float] = (20.0, 65.0),
@@ -340,7 +434,8 @@ def compute_correction(
 ) -> tuple[np.ndarray, float]:
     """Full-resolution correction curve shared by the room scripts.
 
-    Pipeline: fractional-octave smooth → ``target - smoothed`` → remove a
+    Pipeline: fractional-octave smooth (fixed or frequency-dependent) →
+    ``target - smoothed`` → remove a
     level offset → taper the unreliable bass and ultrasonic regions to zero →
     clamp to a safe gain window.
 
@@ -363,7 +458,13 @@ def compute_correction(
     Returns the full-resolution ``(correction, level_offset)``; downsample to
     GraphicEQ bands separately with :func:`downsample_bands`.
     """
-    smoothed = smooth_oct(freq, raw_spl, smoothing)
+    # ``smoothing`` is either a fixed fraction of an octave or a callable
+    # ``(freq, spl) -> spl`` for a frequency-dependent bandwidth; see
+    # :func:`variable_smooth_oct`.
+    if callable(smoothing):
+        smoothed = smoothing(freq, raw_spl)
+    else:
+        smoothed = smooth_oct(freq, raw_spl, smoothing)
     correction = target - smoothed
 
     if level_offset is None:

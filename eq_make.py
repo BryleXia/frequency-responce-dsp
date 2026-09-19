@@ -23,6 +23,8 @@ from eq_common import (
     design_minimum_phase_ir,
     energy_average,
     harman_nearfield_target,
+    incoherent_sum_db,
+    interference_veto_ceiling,
     ir_magnitude_db,
     load_measurements,
     log_interp,
@@ -33,6 +35,7 @@ from eq_common import (
     save_fig,
     setup_freq_axis,
     smooth_oct,
+    variable_smooth_oct,
     write_graphic_eq as write_graphic_eq_file,
     write_stereo_ir_wav,
 )
@@ -78,6 +81,60 @@ BASS_FLOOR = 40.0
 IR_N = 65536
 IR_FS_LIST = (48000, 44100)
 
+# --- Correction smoothing ------------------------------------------------
+# Frequency-dependent, and derived from these measurements rather than copied
+# from a table.  Split-half reliability on the 8-position batch (4 vs 4
+# positions, 35 splits, Spearman-Brown corrected up to the 8-position
+# average) says how much of the fine structure at a given bandwidth is
+# reproducible, i.e. how much of it is worth correcting at all:
+#
+#   band           R8 @1/6     R8 @1/24    real / noise @1/24 (dB RMS)
+#   100-250 Hz     0.95-0.99   0.95-0.99      2.2-2.8 / 0.3-0.5
+#   250-630 Hz     0.87-0.97   0.85-0.96      1.9-2.6 / 0.4-0.9
+#   630-2000 Hz    0.75-0.89   0.55-0.80      1.1-1.6 / 0.8-1.0
+#   2-8 kHz        0.21-0.87   0.30-0.64      0.6-1.0 / 0.5-0.9
+#   8-16 kHz       0.00-0.41   0.00-0.29        <=0.6 / <=0.9
+#
+# Below ~600 Hz the fine structure is essentially fully reproducible, so a
+# fixed 1/6 was discarding real, correctable detail (160-250 Hz recovers
+# ~0.7 dB of reproducible structure at 1/24).  Above 2 kHz nothing is gained
+# by resolving finer -- and nothing by resolving coarser either: widening the
+# HF end to REW's recommended 1/3 octave measurably worsened the residual
+# both on the spatial average and at every individual position, so the HF
+# bandwidth deliberately stays where it has always been.  Do not widen it on
+# the strength of REW's generic recommendation: that recommendation exists to
+# protect single-position measurements, and this pipeline already protects
+# itself with an 8-position energy average plus the consistency ceiling.
+SMOOTH_NODES = [(20.0, 1 / 24), (600.0, 1 / 24), (2000.0, 1 / 6), (24000.0, 1 / 6)]
+
+# The consistency gate deliberately does NOT follow SMOOTH_NODES.  Its job is
+# to answer "does this feature move when the listener moves", and at a finer
+# bandwidth it misreads a feature's *frequency shift* between positions as
+# amplitude spread -- tightening the ceiling on corrections that are in fact
+# valid.  Measured: matching the spread bandwidth to the correction bandwidth
+# pushed the 250-630 Hz residual back up from 1.24 to 1.51 dB (L channel) and
+# from 1.32 to 1.73 dB (R).  Leave this at 1/6.
+SPREAD_SMOOTHING = 1 / 6
+
+# --- Optional third boost ceiling: measured L+R interference --------------
+# Per-channel magnitude EQ cannot control the L+R acoustic sum: with both
+# channels equalised flat, the sum still carries whatever ripple the L/R
+# relative phase imposes.  The individual-channel exports cannot reveal it
+# either -- they were taken "with no timing reference", so their phase columns
+# are not mutually comparable, and this pipeline discards phase anyway.  The
+# one measurement that does reveal it is L+R playing together, where the room
+# performs the sum.  Drop such a batch in SUM_DIR and it becomes a veto layer;
+# leave it absent and the pipeline behaves exactly as before.  Diagnostics and
+# measurement instructions live in eq_sum_check.py.
+SUM_DIR = BASE / "L+R合成数据"
+SUM_VETO_DB = -2.0
+SUM_VETO_FMAX = 250.0
+
+
+def room_smooth(freq: np.ndarray, spl: np.ndarray) -> np.ndarray:
+    """The room pipeline's smoothing: variable bandwidth per SMOOTH_NODES."""
+    return variable_smooth_oct(freq, spl, SMOOTH_NODES)
+
 
 def _discover_orig_files(data_dir: Path) -> dict[str, list[Path]]:
     result: dict[str, list[Path]] = {}
@@ -95,6 +152,79 @@ def _discover_orig_files(data_dir: Path) -> dict[str, list[Path]]:
             )
         result[ch] = found
     return result
+
+
+def _sum_interference_veto(
+    freq: np.ndarray, orig_avg: dict[str, np.ndarray]
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Third boost ceiling from an L+R-together batch, when one is available.
+
+    Returns ``(ceiling, sum_gain)``, or ``(None, None)`` when SUM_DIR holds no
+    usable batch — in which case the pipeline is unchanged from before this
+    layer existed.
+
+    ``sum_gain`` is the measured L+R response minus the incoherent power sum
+    of the two channel averages, so it reads +3 dB where the two speakers add
+    in phase, 0 dB where they add with random relative phase, and well below 0
+    where they cancel.  That also makes it self-checking: the L+R sweep has to
+    drive each channel at the same level the individual sweeps used, and if it
+    did not, the mid/high band drifts away from 0 dB and the veto is refused
+    rather than applied to a bad comparison.
+    """
+    if not SUM_DIR.is_dir():
+        print(f"  L+R sum check: skipped ({SUM_DIR.name}/ not present)")
+        return None, None
+    paths = sorted(SUM_DIR.glob("L+R *.txt"))
+    if not paths:
+        print(f"  L+R sum check: skipped (no 'L+R *.txt' files in {SUM_DIR.name}/)")
+        return None, None
+
+    sum_freq, sum_spls = load_measurements(paths)
+    if len(sum_freq) != len(freq) or not np.allclose(
+        sum_freq, freq, rtol=0, atol=GRID_MATCH_ATOL
+    ):
+        raise ValueError(
+            f"Frequency grid mismatch between {ORIG_DIR.name}/ and {SUM_DIR.name}/."
+        )
+    sum_avg = energy_average(sum_spls)
+    # Smooth at the gate bandwidth, not the correction bandwidth: a veto should
+    # mark a band, not a handful of isolated points.
+    sum_gain = smooth_oct(
+        freq, sum_avg - incoherent_sum_db(orig_avg["L"], orig_avg["R"]), SPREAD_SMOOTHING
+    )
+
+    hf = (freq >= 2000) & (freq <= 8000)
+    hf_median = float(np.median(sum_gain[hf]))
+    print(
+        f"  L+R sum check: {len(paths)} positions, sum gain vs incoherent sum "
+        f"= {hf_median:+.1f} dB median at 2-8 kHz (expect ~0)"
+    )
+    if abs(hf_median) > 3.0:
+        print(
+            "    WARNING: that is too far from 0 dB to trust — the L+R sweep was "
+            "probably not at the same per-channel output level as the individual "
+            "sweeps. Veto layer NOT applied; re-measure before relying on it."
+        )
+        return None, sum_gain
+
+    ceiling = interference_veto_ceiling(
+        freq, sum_gain, BOOST_CAP, veto_db=SUM_VETO_DB, f_max=SUM_VETO_FMAX
+    )
+    vetoed = ceiling <= 0.0
+    if vetoed.any():
+        vf = freq[vetoed]
+        print(
+            f"    veto: boost forbidden at {int(vetoed.sum())} point(s), "
+            f"{vf.min():.0f}-{vf.max():.0f} Hz — the measured sum falls more than "
+            f"{-SUM_VETO_DB:.0f} dB below the incoherent sum there, so L and R are "
+            "cancelling and boost cannot fill it."
+        )
+    else:
+        print(
+            f"    veto: nothing forbidden — no L/R cancellation below "
+            f"{SUM_VETO_FMAX:.0f} Hz exceeds {-SUM_VETO_DB:.0f} dB."
+        )
+    return ceiling, sum_gain
 
 
 def make_eq(
@@ -123,6 +253,7 @@ def make_eq(
         freq,
         raw_spl,
         target,
+        smoothing=room_smooth,
         level_offset=level_offset,
         bass_taper=(BASS_FLOOR, BASS_FLOOR),
         clip=(-18.0, BOOST_CAP),
@@ -166,14 +297,16 @@ def main() -> None:
         ):
             raise ValueError(f"Frequency grid mismatch in {ch} measurements.")
         orig_avg[ch] = energy_average(spls)
-        orig_spread[ch] = position_spread(spls, freq_ch)
+        orig_spread[ch] = position_spread(spls, freq_ch, smoothing=SPREAD_SMOOTHING)
         print(f"  {ch}: {len(paths)} positions, inter-position spread "
               f"median {np.median(orig_spread[ch]):.1f} dB, max {orig_spread[ch].max():.1f} dB")
 
     if freq is None:
         raise ValueError("No room measurements were loaded.")
 
-    orig_sm = {ch: smooth_oct(freq, orig_avg[ch]) for ch in ("L", "R")}
+    # Same smoother the correction uses, so the plots and the 1 kHz anchor
+    # describe the very curve the correction was derived from.
+    orig_sm = {ch: room_smooth(freq, orig_avg[ch]) for ch in ("L", "R")}
     idx_1k = int(np.argmin(np.abs(freq - 1000)))
     common_ref = float((orig_sm["L"][idx_1k] + orig_sm["R"][idx_1k]) / 2)
     target = harman_nearfield_target(freq, common_ref)
@@ -184,14 +317,17 @@ def main() -> None:
     mid = (freq >= 200) & (freq <= 8000)
     lr_level_diff = float(np.mean(orig_sm["L"][mid]) - np.mean(orig_sm["R"][mid]))
 
-    print("\nComputing EQ corrections (1/6-oct smooth, dual boost ceiling)...")
+    print("\nComputing EQ corrections (variable smooth 1/24->1/6, boost ceilings)...")
     physical = physical_boost_ceiling(freq, PHYSICAL_CEILING_POINTS, BOOST_CAP)
+    sum_veto, sum_gain = _sum_interference_veto(freq, orig_avg)
     ceiling: dict[str, np.ndarray] = {}
     for ch in ("L", "R"):
         consistency = consistency_boost_ceiling(
             orig_spread[ch], BOOST_CAP, SPREAD_TOLERANCE, SPREAD_SLOPE
         )
         ceiling[ch] = np.minimum(physical, consistency)
+        if sum_veto is not None:
+            ceiling[ch] = np.minimum(ceiling[ch], sum_veto)
     for label, lo, hi in [("45-70 Hz", 45, 70), ("70-150 Hz", 70, 150), ("150 Hz+", 150, 20000)]:
         band = (freq >= lo) & (freq <= hi)
         print(
@@ -215,11 +351,29 @@ def main() -> None:
             freq, orig_avg[ch], target, ceiling[ch], level_offset=common_offset
         )
         rms = float(np.sqrt(np.mean(eq_gain[ch] ** 2)))
-        limited = (eq_gain[ch] > 0) & (eq_gain[ch] >= ceiling[ch] - 1e-9)
+        # A vetoed point is held at exactly 0 dB, so it must be excluded from
+        # the "ceiling-limited" test below -- otherwise the points the veto
+        # took away would silently vanish from the report.
+        vetoed = np.zeros(len(freq), dtype=bool)
+        if sum_veto is not None:
+            vetoed = sum_veto <= 0.0
+        limited = (eq_gain[ch] > 0) & (eq_gain[ch] >= ceiling[ch] - 1e-9) & ~vetoed
         print(
             f"  {ch}: gain [{eq_gain[ch].min():+.1f}, {eq_gain[ch].max():+.1f}] dB  "
             f"RMS={rms:.1f} dB  ceiling-limited at {limited.sum()} of {len(freq)} points"
+            + (f"  (+{int(vetoed.sum())} vetoed by the L+R sum check)" if vetoed.any() else "")
         )
+        # The cut floor is deliberately never softened, but hitting it is worth
+        # saying out loud: a modal peak that wants more than 18 dB of cut is a
+        # placement/treatment problem that EQ is only papering over.
+        floored = eq_gain[ch] <= -18.0 + 1e-9
+        if floored.any():
+            ff = freq[floored]
+            print(
+                f"    NOTE: {int(floored.sum())} point(s) clipped at the -18 dB cut "
+                f"floor, {ff.min():.0f}-{ff.max():.0f} Hz. A peak needing more cut "
+                "than that wants absorption or a speaker/listener move, not EQ."
+            )
     print(
         f"\n  Measured L-R midrange level: {lr_level_diff:+.2f} dB "
         f"(positive = L louder) - corrected to centre via shared offset {common_offset:+.2f} dB"
