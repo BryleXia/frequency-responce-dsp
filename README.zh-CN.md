@@ -37,8 +37,8 @@
 上面的 shelf 数值与高频斜率只是本次校准采用的版本，不是公开发表的标准曲线：其形态沿用了
 聆听位偏好研究的一般结论，而具体数值是为本工具实际校准的桌面近场监听音箱定下的。如果你校准
 的是别的音箱、别的场景——距离更远的书架箱、落地箱、家庭影院——请换成适合该场景的目标曲线。
-曲线定义在唯一一处：`eq_common.py` 里的 `harman_nearfield_target`，`eq_make.py`
-使用它，替换只需改这里。`eq_make.py` 里的低频提升上限同样反映的是一只
+曲线定义在唯一一处：`eq_dsp/correction.py` 里的 `harman_nearfield_target`（并由 `eq_common.py`
+统一再导出），`eq_make.py` 使用它，替换只需改这里。`eq_make.py` 里的低频提升上限同样反映的是一只
 3.5 英寸小单元的能力极限，不是一条通用规则。
 
 校正以**最小相位**滤波器实现，因此群延迟很低，也不会引入预振铃。
@@ -68,16 +68,26 @@ pip install numpy matplotlib
 python eq_make.py
 ```
 
+常用可选参数：
+
+```
+python eq_make.py --data-dir 批次目录 --out-dir 输出目录
+python eq_make.py --spread-ref 宽位置参考批目录   # 跨批次复用位置离散度先验
+python eq_make.py --no-sum                        # 跳过 L+R 干涉否决检查
+```
+
 输出位于 `output/`：
 
 | 文件 | 用途 |
 | --- | --- |
-| `room_eq_48000Hz.wav`、`room_eq_44100Hz.wav` | 立体声最小相位 FIR 卷积核，推荐使用 |
+| `room_eq_48000Hz.wav`、`room_eq_44100Hz.wav` | 立体声最小相位 FIR 卷积核（131072 tap），推荐使用 |
 | `left_eq.txt`、`right_eq.txt` | GraphicEQ 文本，供无法使用卷积的场景 |
 | `15…19_*.png` | 校准前后预测响应、相对目标的残差、以及提升上限曲线 |
 | `20…21_*.png` | L+R 合成响应诊断图——仅当存在 `L+R合成数据/` 时（见下） |
 
-脚本生成后会把 `.wav` 读回，核对其幅频响应与设计的校正量是否一致；设计目标是最坏误差低于 0.1 dB。
+在写入前，管线还会运行一层仅做削减的显式左右平衡层（`lr_balance_trim`，1/3 倍频程平滑、
+40 Hz–6 kHz 内上限 6 dB），防止单侧撞到提升上限时把声像拉偏。`.wav` 生成后会立刻读回
+核对幅频响应（>1.0 dB 告警、>3.0 dB 拒写）。
 
 ### 3. 应用
 

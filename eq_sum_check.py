@@ -1,77 +1,32 @@
 """
 eq_sum_check.py — L+R sum-response diagnostics and veto.
 
-Reads three batches and reports the one quantity per-channel magnitude EQ
-cannot control: what the two speakers actually do *together* at the listening
-position.
-
-  * 原始数据/      individual L and R listening-position sweeps (the pipeline's
-                   normal input, 8 head positions)
-  * L+R合成数据/   the same positions re-measured with BOTH channels playing
-
-The comparison is
-
-    sum_gain(f) = measured L+R (f)  -  incoherent_sum(L_avg, R_avg)(f)
-
-where the second term is the power sum of the two channel averages, i.e. the
-level two sources of those magnitudes would reach if their relative phase were
-random.  Reference points:
-
-    +3 dB   the two speakers add fully in phase
-     0 dB   they add with random relative phase
-    << 0    they are cancelling each other
-
-Why bother: per-channel EQ equalises each speaker flat *on its own*, and that
-says nothing about the sum.  Two channels can each measure flat and still
-cancel at the seat, because cancellation depends on the relative phase the two
-paths arrive with -- which no per-channel magnitude filter controls.  Boosting
-such a null spends amplifier headroom and driver excursion without filling it.
-Where the sum falls well below the incoherent reference, the veto forbids
-boost (cuts are never restricted); eq_make.py applies it as a third ceiling.
-
-WHY A SEPARATE L+R MEASUREMENT, RATHER THAN COMPUTING THE SUM:
-the individual exports carry `no timing reference`, so their absolute delays
-are arbitrary and their phase columns are not mutually comparable -- a
-computed complex sum would be meaningless.  Measuring L+R together sidesteps
-this entirely: the room performs the sum acoustically, and the microphone just
-records the result.  No timing reference is needed for that.
-
-HOW TO MEASURE (REW), matching the existing batches exactly:
-  1. Leave both channels connected and playing; select L+R as the measurement
-     input so the sweep drives both.
-  2. Keep the SAME per-channel output level as the individual sweeps.  This is
-     the one thing that can silently corrupt the comparison, and the script
-     checks it for you: the sum gain at 2-8 kHz must come out near 0 dB, and
-     a batch that misses by more than 3 dB is refused rather than trusted.
-  3. Same mic orientation (90 deg, pointing at the ceiling) and the matching
-     90-degree calibration file.
-  4. Same 6-8 head positions.
-  5. Export exactly like the other batches: native resolution, smoothing
-     None.  Save into L+R合成数据/ as  "L+R 90-1 ...txt", "L+R 90-2 ...txt".
-
-Run:  py -3 eq_sum_check.py
-Writes output/20_sum_gain.png and output/21_sum_vs_channels.png.
+Reads individual L/R sweeps (default: ``原始数据/``) and L+R-together sweeps
+(default: ``L+R合成数据/``) and reports ``sum_gain = measured L+R - incoherent_sum(L, R)``.
 """
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 
-from eq_common import (
-    GRID_MATCH_ATOL,
+from eq_dsp import (
+    SumCheckResult,
+    analyze_lr_sum,
+    assert_grids_match,
+    discover_channel_files,
     energy_average,
-    incoherent_sum_db,
-    interference_veto_ceiling,
     load_measurements,
     position_spread,
     save_fig,
     setup_freq_axis,
-    smooth_oct,
 )
 from eq_make import (
+    BASE,
+    BOOST_CAP,
     ORIG_DIR,
     OUTPUT_DIR,
     SPREAD_SMOOTHING,
@@ -81,64 +36,52 @@ from eq_make import (
 )
 
 BANDS = [
-    (40, 63), (63, 100), (100, 160), (160, 250), (250, 400),
-    (400, 630), (630, 1000), (1000, 2000), (2000, 4000),
-    (4000, 8000), (8000, 16000),
+    (40, 63),
+    (63, 100),
+    (100, 160),
+    (160, 250),
+    (250, 400),
+    (400, 630),
+    (630, 1000),
+    (1000, 2000),
+    (2000, 4000),
+    (4000, 8000),
+    (8000, 16000),
 ]
 
 
-def load_channel(data_dir: Path, ch: str) -> tuple[np.ndarray, list[np.ndarray]]:
-    paths = sorted(data_dir.glob(f"{ch} *.txt"))
-    if not paths:
-        raise FileNotFoundError(f"No {ch}-channel files in {data_dir}")
-    return load_measurements(paths)
+def _resolve_path(raw: str | Path) -> Path:
+    p = Path(raw)
+    return p if p.is_absolute() else BASE / p
 
 
-def load_sum(data_dir: Path) -> tuple[np.ndarray, list[np.ndarray]]:
-    paths = sorted(data_dir.glob("L+R *.txt"))
-    if not paths:
-        raise FileNotFoundError(
-            f"No L+R files in {data_dir}. Expect files named 'L+R 90-1 ...txt'."
-        )
-    return load_measurements(paths)
-
-
-def main() -> None:
-    if not SUM_DIR.is_dir():
-        raise SystemExit(
-            f"Missing {SUM_DIR}\n"
-            "Measure L+R playing together (see the header of this script for the\n"
-            "REW recipe) and export into that directory."
-        )
-
-    print("Loading individual channel measurements...")
-    freq, l_spls = load_channel(ORIG_DIR, "L")
-    freq_r, r_spls = load_channel(ORIG_DIR, "R")
-    if len(freq_r) != len(freq) or not np.allclose(
-        freq_r, freq, rtol=0, atol=GRID_MATCH_ATOL
-    ):
-        raise ValueError("L and R grids differ in 原始数据/.")
-    print(f"  L: {len(l_spls)} positions   R: {len(r_spls)} positions")
-
-    print("Loading L+R sum measurements...")
-    sum_freq, sum_spls = load_sum(SUM_DIR)
-    if len(sum_freq) != len(freq) or not np.allclose(
-        sum_freq, freq, rtol=0, atol=GRID_MATCH_ATOL
-    ):
-        raise ValueError(f"Grid mismatch between {ORIG_DIR.name}/ and {SUM_DIR.name}/.")
-    print(f"  L+R: {len(sum_spls)} positions")
-
-    l_avg = energy_average(l_spls)
-    r_avg = energy_average(r_spls)
-    sum_avg = energy_average(sum_spls)
-
-    # Smoothed at the same bandwidth the pipeline's consistency gate uses, so a
-    # veto marks a band rather than a handful of isolated points.
-    sum_gain = smooth_oct(
-        freq, sum_avg - incoherent_sum_db(l_avg, r_avg), SPREAD_SMOOTHING
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Diagnose L+R acoustic sum gain and interference veto."
     )
-    power_sum = incoherent_sum_db(l_avg, r_avg)
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="directory holding individual L/R sweeps (default: 原始数据)",
+    )
+    parser.add_argument(
+        "--sum-dir",
+        default=None,
+        help="directory holding L+R *.txt sweeps (default: L+R合成数据)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="output directory for diagnostic plots (default: output)",
+    )
+    return parser.parse_args(argv)
 
+
+def print_sum_report(
+    freq: np.ndarray,
+    result: SumCheckResult,
+    sum_dir: Path,
+) -> None:
     print("\n=== Sum gain vs incoherent power sum (dB) ===")
     print("  +3 in phase | 0 random phase | negative = cancelling")
     print("  band (Hz)       mean     min     max    verdict")
@@ -146,17 +89,17 @@ def main() -> None:
         m = (freq >= lo) & (freq < hi)
         if not m.any():
             continue
-        seg = sum_gain[m]
+        seg = result.sum_gain[m]
         flag = "CANCELLING" if seg.min() < SUM_VETO_DB and lo < SUM_VETO_FMAX else ""
         print(
             f"  {lo:>5d}-{hi:<6d}  {seg.mean():+6.2f}  {seg.min():+6.2f}  "
             f"{seg.max():+6.2f}   {flag}"
         )
 
-    hf = (freq >= 2000) & (freq <= 8000)
-    hf_median = float(np.median(sum_gain[hf]))
-    print(f"\n  Sanity check, 2-8 kHz (should be ~0 dB): {hf_median:+.2f} dB median")
-    if abs(hf_median) <= 3.0:
+    print(
+        f"\n  Sanity check, 2-8 kHz (should be ~0 dB): {result.hf_median_db:+.2f} dB median"
+    )
+    if result.valid:
         print("  -> sweep levels look consistent; the comparison is valid.")
     else:
         print(
@@ -165,59 +108,106 @@ def main() -> None:
             "     ratio is offset. Re-measure before acting on this."
         )
 
-    veto = interference_veto_ceiling(
-        freq, sum_gain, cap=9.0, veto_db=SUM_VETO_DB, f_max=SUM_VETO_FMAX
-    )
-    vetoed = veto <= 0.0
-    if vetoed.any():
-        vf = freq[vetoed]
+    if result.vetoed_mask.any():
+        vf = freq[result.vetoed_mask]
         print(
-            f"\n  Boost forbidden at {int(vetoed.sum())} point(s), "
+            f"\n  Boost forbidden at {int(result.vetoed_mask.sum())} point(s), "
             f"{vf.min():.0f}-{vf.max():.0f} Hz."
         )
-        print(f"  eq_make.py applies this automatically whenever {SUM_DIR.name}/ is present.")
+        print(f"  eq_make.py applies this automatically whenever {sum_dir.name}/ is present.")
     else:
         print(
             f"\n  No cancellation deeper than {SUM_VETO_DB:.0f} dB below "
             f"{SUM_VETO_FMAX:.0f} Hz -- nothing to veto."
         )
 
-    spread = position_spread(sum_spls, freq, smoothing=SPREAD_SMOOTHING)
+    spread = position_spread(result.sum_spls, freq, smoothing=SPREAD_SMOOTHING)
     print(
         f"\n  L+R inter-position spread: median {np.median(spread):.1f} dB, "
         f"max {spread.max():.1f} dB"
     )
 
-    OUTPUT_DIR.mkdir(exist_ok=True)
+
+def plot_sum_figures(
+    freq: np.ndarray,
+    orig_avg: dict[str, np.ndarray],
+    result: SumCheckResult,
+    out_dir: Path,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     fig, ax = plt.subplots(figsize=(11, 5))
-    ax.axhline(3.0, color="green", linewidth=1.0, linestyle=":",
-               label="+3 dB (fully in phase)")
-    ax.axhline(0.0, color="grey", linewidth=1.0, linestyle=":",
-               label="0 dB (random relative phase)")
-    ax.axhline(SUM_VETO_DB, color="red", linewidth=1.0, linestyle="--",
-               label=f"{SUM_VETO_DB:.0f} dB (boost vetoed below)")
+    ax.axhline(3.0, color="green", linewidth=1.0, linestyle=":", label="+3 dB (fully in phase)")
+    ax.axhline(0.0, color="grey", linewidth=1.0, linestyle=":", label="0 dB (random relative phase)")
+    ax.axhline(SUM_VETO_DB, color="red", linewidth=1.0, linestyle="--", label=f"{SUM_VETO_DB:.0f} dB (boost vetoed below)")
     ax.axvline(SUM_VETO_FMAX, color="red", linewidth=0.8, alpha=0.4)
-    ax.plot(freq, sum_gain, linewidth=1.8, color="purple",
-            label="Measured L+R minus incoherent sum")
+    ax.plot(freq, result.sum_gain, linewidth=1.8, color="purple", label="Measured L+R minus incoherent sum")
     ax.set_title("L+R sum gain — how the two speakers combine at the listening position")
     ax.set_ylim(-12, 6)
     setup_freq_axis(ax, ylabel="Sum gain (dB)")
-    save_fig(fig, OUTPUT_DIR, "20_sum_gain.png")
+    save_fig(fig, out_dir, "20_sum_gain.png")
 
     fig, ax = plt.subplots(figsize=(11, 5))
-    ax.plot(freq, sum_avg, linewidth=1.8, color="purple", label="Measured L+R (avg)")
-    ax.plot(freq, power_sum, linewidth=1.5, color="grey", linestyle="--",
-            label="Incoherent power sum of L, R")
-    ax.plot(freq, l_avg, linewidth=1.2, color="steelblue", alpha=0.6, label="L alone (avg)")
-    ax.plot(freq, r_avg, linewidth=1.2, color="darkorange", alpha=0.6, label="R alone (avg)")
-    rms_lr = float(np.sqrt(np.mean((l_avg - r_avg) ** 2)))
+    ax.plot(freq, result.sum_avg, linewidth=1.8, color="purple", label="Measured L+R (avg)")
+    ax.plot(freq, result.power_sum, linewidth=1.5, color="grey", linestyle="--", label="Incoherent power sum of L, R")
+    ax.plot(freq, orig_avg["L"], linewidth=1.2, color="steelblue", alpha=0.6, label="L alone (avg)")
+    ax.plot(freq, orig_avg["R"], linewidth=1.2, color="darkorange", alpha=0.6, label="R alone (avg)")
+    rms_lr = float(np.sqrt(np.mean((orig_avg["L"] - orig_avg["R"]) ** 2)))
     ax.set_title(f"Channels vs their sum  (L vs R differ by {rms_lr:.2f} dB RMS broadband)")
     ax.set_ylim(50, 100)
     setup_freq_axis(ax)
-    save_fig(fig, OUTPUT_DIR, "21_sum_vs_channels.png")
+    save_fig(fig, out_dir, "21_sum_vs_channels.png")
 
+
+def run_sum_check(
+    data_dir: Path = ORIG_DIR,
+    sum_dir: Path = SUM_DIR,
+    out_dir: Path = OUTPUT_DIR,
+) -> SumCheckResult:
+    if not sum_dir.is_dir():
+        raise SystemExit(
+            f"Missing {sum_dir}\n"
+            "Measure L+R playing together (see eq_sum_check.py) and export into that directory."
+        )
+
+    print("Loading individual channel measurements...")
+    files = discover_channel_files(data_dir, warn_on_axis_mix=False)
+    freq, l_spls = load_measurements(files["L"])
+    freq_r, r_spls = load_measurements(files["R"])
+    assert_grids_match(freq_r, freq, f"L and R grids differ in {data_dir.name}/.")
+    print(f"  L: {len(l_spls)} positions   R: {len(r_spls)} positions")
+
+    orig_avg = {"L": energy_average(l_spls), "R": energy_average(r_spls)}
+
+    print("Loading L+R sum measurements...")
+    result, skip_reason = analyze_lr_sum(
+        freq,
+        orig_avg,
+        sum_dir,
+        smoothing=SPREAD_SMOOTHING,
+        boost_cap=BOOST_CAP,
+        veto_db=SUM_VETO_DB,
+        f_max=SUM_VETO_FMAX,
+        orig_dir_name=data_dir.name,
+    )
+    if result is None:
+        raise SystemExit(
+            f"No usable L+R measurements in {sum_dir} ({skip_reason})."
+        )
+    print(f"  L+R: {len(result.sum_spls)} positions")
+
+    print_sum_report(freq, result, sum_dir)
+    plot_sum_figures(freq, orig_avg, result, out_dir)
     print("\nDone.")
+    return result
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    data_dir = _resolve_path(args.data_dir) if args.data_dir else ORIG_DIR
+    sum_dir = _resolve_path(args.sum_dir) if args.sum_dir else SUM_DIR
+    out_dir = _resolve_path(args.out_dir) if args.out_dir else OUTPUT_DIR
+    run_sum_check(data_dir=data_dir, sum_dir=sum_dir, out_dir=out_dir)
 
 
 if __name__ == "__main__":

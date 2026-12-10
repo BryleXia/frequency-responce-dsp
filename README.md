@@ -49,10 +49,10 @@ research, while the parameters were set for the nearfield desktop monitors this
 tool was built around. If you are correcting a different kind of speaker in a
 different kind of room — bookshelf speakers at a greater distance, floorstanders,
 home theatre — substitute a target suited to that application. The curve lives
-in a single function, `harman_nearfield_target` in `eq_common.py`, used by
-`eq_make.py` — swap it there. The bass boost ceilings in
-`eq_make.py` likewise encode the limits of a small 3.5-inch woofer, not a
-general rule.
+in a single function, `harman_nearfield_target` (in `eq_dsp/correction.py`,
+re-exported by `eq_common.py`), used by `eq_make.py` — swap it there. The bass
+boost ceilings in `eq_make.py` likewise encode the limits of a small 3.5-inch
+woofer, not a general rule.
 
 Correction is applied as a **minimum-phase** filter, so the group delay stays low
 and no pre-ringing is introduced.
@@ -84,18 +84,28 @@ job, done once and deterministically, not delegated to the export dialog.
 python eq_make.py
 ```
 
+Optional flags:
+
+```
+python eq_make.py --data-dir path/to/batch --out-dir path/to/out
+python eq_make.py --spread-ref path/to/wider_batch   # reuse spread prior across sessions
+python eq_make.py --no-sum                           # skip L+R interference veto check
+```
+
 Outputs land in `output/`:
 
 | File | Purpose |
 | --- | --- |
-| `room_eq_48000Hz.wav`, `room_eq_44100Hz.wav` | Stereo minimum-phase FIR kernels — the recommended output |
+| `room_eq_48000Hz.wav`, `room_eq_44100Hz.wav` | Stereo minimum-phase FIR kernels (131072 taps) — the recommended output |
 | `left_eq.txt`, `right_eq.txt` | GraphicEQ text, for setups where convolution is unavailable |
 | `15…19_*.png` | Predicted before/after response, residual against target, and the boost-ceiling curves |
 | `20…21_*.png` | L+R sum diagnostics — only when `L+R合成数据/` is present (see below) |
 
-The script reads each generated `.wav` back and verifies its magnitude response
-against the intended correction; the design keeps the worst-case error below
-0.1 dB.
+An explicit cut-only L/R balance layer (`lr_balance_trim`, 1/3-octave smoothed,
+capped at 6 dB over 40 Hz–6 kHz) runs after per-channel clamping so boost
+ceilings cannot drag the phantom centre off-axis. The script then reads each
+generated `.wav` back and verifies its magnitude response against the intended
+correction (warning above 1.0 dB, aborting above 3.0 dB).
 
 ### 3. Apply
 
